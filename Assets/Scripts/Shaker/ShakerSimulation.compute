@@ -1,0 +1,214 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel UpdateParticles
+
+struct Particle 
+{
+    int3 gridPosition;
+    float3 innerPosition;
+    float3 velocity;
+};
+
+RWStructuredBuffer<Particle> particles;
+RWStructuredBuffer<float3> rotations;
+RWStructuredBuffer<int> gridOccupied;
+RWStructuredBuffer<int3> twentySevenDirections;
+
+float4 gridSize;
+float4 gravity;
+float deltaTime;
+float totalTime;
+int forceRange;
+float forceStrength;
+
+int isLoop;
+
+Texture2D<float4> _NoiseTex;
+float _RotateSpeed;
+
+float3 LimitPositionToGrid(float3 position)
+{
+    position.x = clamp(position.x, 0.0, gridSize.x - 1);
+    position.y = clamp(position.y, 0.0, gridSize.y - 1);
+    position.z = clamp(position.z, 0.0, gridSize.z - 1);
+    return position;
+}
+int3 GetGridPosition(float3 position)
+{
+    int3 gridPos;
+    gridPos.x = (int)round(position.x);
+    gridPos.y = (int)round(position.y);
+    gridPos.z = (int)round(position.z);
+    return gridPos;
+}
+bool IsGridPositionValid(int3 gridPos)
+{
+    if (gridPos.x < 0 || gridPos.x >= (int)gridSize.x) return false;
+    if (gridPos.y < 0 || gridPos.y >= (int)gridSize.y) return false;
+    if (gridPos.z < 0 || gridPos.z >= (int)gridSize.z) return false;
+    return true;
+}
+bool IsGridPositionOccupied(int3 gridPos)
+{
+    if (!IsGridPositionValid(gridPos)) return false;
+    int index = gridPos.x + gridPos.y * (int)gridSize.x + gridPos.z * (int)gridSize.x * (int)gridSize.y;
+    return gridOccupied[index] == 1;
+}
+float3 GetVelocityAdditionFromGravity()
+{
+    return float3(gravity.x, gravity.y, gravity.z);
+}
+float3 GetVelocityAdditionFromParticle(int3 selfGridPos, int3 otherGridPos)
+{
+    if (selfGridPos.x == otherGridPos.x && selfGridPos.y == otherGridPos.y && selfGridPos.z == otherGridPos.z)
+    {
+        return float3(0,0,0);
+    }
+    if (!IsGridPositionValid(otherGridPos)) return float3(0,0,0);
+    if (!IsGridPositionOccupied(otherGridPos)) return float3(0,0,0);
+    float3 direction = normalize(float3(otherGridPos) - float3(selfGridPos));
+    float distance = length(float3(otherGridPos) - float3(selfGridPos));
+    distance /= 2.0;
+    float strength = forceStrength * (1.0 / pow(distance, 3) - 1.0 / pow(distance, 5));
+    return direction * strength;
+}
+float3 GetVelocityAdditionFromAllParticles(int3 selfGridPos)
+{
+    float3 addition = float3(0,0,0);
+    for (int x = selfGridPos.x - forceRange; x <= selfGridPos.x + forceRange; x++)
+    {
+        for (int y = selfGridPos.y - forceRange; y <= selfGridPos.y + forceRange; y++)
+        {
+            for (int z = selfGridPos.z - forceRange; z <= selfGridPos.z + forceRange; z++)
+            {
+                int3 otherGridPos = int3(x, y, z);
+                addition += GetVelocityAdditionFromParticle(selfGridPos, otherGridPos);
+            }
+        }
+    }
+    return addition;
+}
+Particle ExchangePosition(Particle p, int3 newGridPos, int oldIndex, int newIndex, out bool success)
+{
+    if (gridOccupied[newIndex] == 0) 
+    {
+        int temp = 0;
+        while (true)
+        {
+            InterlockedCompareExchange(gridOccupied[newIndex], 2, 0, temp);
+            if (temp != 2) break;
+        }
+        if (gridOccupied[newIndex] == 0) 
+        {
+            InterlockedExchange(gridOccupied[oldIndex], 0, temp);
+            InterlockedExchange(gridOccupied[newIndex], 1, temp);
+            p.gridPosition = newGridPos;
+            success = true;
+        }
+        else
+        {
+            success = false;
+        }
+    }
+    else
+    {
+        success = false;
+    }
+    return p;
+}
+Particle SetNewPosition(Particle p, int3 newGridPos, uint id)
+{
+    int3 diff = int3(newGridPos) - int3(p.gridPosition);
+    int3 absDiff = abs(diff);
+    absDiff = clamp(absDiff, 0, 1);
+    int3 offsetLimit = int3(1,1,1) - absDiff;
+    int3 innerNewGridPos = newGridPos;
+    if (!IsGridPositionValid(innerNewGridPos))
+    {
+        if (isLoop == 1)
+        {
+            innerNewGridPos.x = (innerNewGridPos.x + (int)gridSize.x) % (int)gridSize.x;
+            innerNewGridPos.y = (innerNewGridPos.y + (int)gridSize.y) % (int)gridSize.y;
+            innerNewGridPos.z = (innerNewGridPos.z + (int)gridSize.z * 100) % (int)gridSize.z;
+        }
+        else
+        {
+            p.velocity *= 0.5;
+            p.innerPosition = p.gridPosition;
+            return p;
+        }
+    }
+    int oldIndex = p.gridPosition.x + p.gridPosition.y * (int)gridSize.x + p.gridPosition.z * (int)gridSize.x * (int)gridSize.y;
+    int newIndex = innerNewGridPos.x + innerNewGridPos.y * (int)gridSize.x + innerNewGridPos.z * (int)gridSize.x * (int)gridSize.y;
+    if (gridOccupied[newIndex] == 0)
+    {
+        bool temp = false;
+        p = ExchangePosition(p, innerNewGridPos, oldIndex, newIndex, temp);
+        if (temp && isLoop == 1)
+        {
+            p.innerPosition = p.gridPosition;
+        }
+    }
+    else
+    {
+        bool found = false;
+        for (int i = 0; i < 8; i++)
+        {
+            int randIndex = (int)(frac(sin(id + sin(totalTime * 161631) * 1625.15110 + i * 14899.01) * 43758.5453) * 27);
+            int3 offset = int3(twentySevenDirections[randIndex]) * offsetLimit;
+            int3 tryGridPos = p.gridPosition + int3(offset);
+            int tryIndex = tryGridPos.x + tryGridPos.y * (int)gridSize.x + tryGridPos.z * (int)gridSize.x * (int)gridSize.y;
+            if (IsGridPositionValid(tryGridPos))
+            {
+                p = ExchangePosition(p, tryGridPos, oldIndex, tryIndex, found);
+                if (found) break;
+            }
+        }
+        if (!found)
+        {
+            p.velocity *= 0.5;
+            p.innerPosition = p.gridPosition;
+        }
+    }
+    return p;
+}
+
+float3 GetRotation(uint id)
+{
+    float2 noiseUV = float2
+    (
+        frac(sin(id * 12.9898) * 43758.5453), 
+        frac(sin(id * 39.3467) * 43758.5453)
+    ) * (1 + totalTime);
+    noiseUV = frac(noiseUV);
+    uint width, height;
+    _NoiseTex.GetDimensions(width, height);
+    float3 noise = _NoiseTex[int2(noiseUV.x * width, noiseUV.y * height)].xyz * 2.0 - 1.0;
+    noise *= max(length(particles[id].velocity) - 2, 0);
+    return noise;
+}
+
+[numthreads(64,1,1)]
+void UpdateParticles (uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= (int)gridSize.x * (int)gridSize.y * (int)gridSize.z) return;
+    Particle p = particles[id.x];
+    float3 acceleration = GetVelocityAdditionFromGravity();
+    acceleration += GetVelocityAdditionFromAllParticles(p.gridPosition);
+
+    p.velocity += acceleration * deltaTime;
+    p.velocity *= 1.0 - pow(p.velocity, 2) * 0.001 * deltaTime;
+    p.innerPosition += p.velocity * deltaTime;
+    int3 newGridPos = GetGridPosition(p.innerPosition);
+    
+    if (newGridPos.x != p.gridPosition.x || newGridPos.y != p.gridPosition.y || newGridPos.z != p.gridPosition.z)
+    {
+        p = SetNewPosition(p, newGridPos, id.x);
+    }
+    
+    particles[id.x] = p;
+
+
+    float3 rotation = rotations[id.x];
+    rotation += GetRotation(id.x) * deltaTime * _RotateSpeed;
+    rotations[id.x] = rotation;
+}
